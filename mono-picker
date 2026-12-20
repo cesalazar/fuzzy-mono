@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+#
+# mono-picker - an fzf picker with three switchable "tabs" for a monorepo:
+#
+#     <apps>       immediate sub-packages of apps/      (MONO_APPS_DIR)
+#     <packages>   immediate sub-packages of packages/  (MONO_PACKAGES_DIR)
+#     worktrees    every registered git worktree
+#
+# Switch tabs inside the picker with Ctrl-l (next) / Ctrl-h (prev). On accept
+# the absolute path of the selection is printed to stdout; a shell wrapper is
+# responsible for cd-ing into it (see the README for zsh/bash/fish snippets).
+#
+# The script re-invokes itself for the list/header/switch actions that fzf runs
+# on each keypress, sharing state through the MONO_* environment variables.
+#
+# Requires: bash, git, fzf >= 0.36 (for the `transform` action).
+
+set -euo pipefail
+
+# Resolve an absolute path to this script so fzf's child shells can re-invoke
+# it. Avoids `readlink -f`, which is not portable (missing on macOS/BSD).
+SELF=${BASH_SOURCE[0]:-$0}
+case $SELF in
+/*) : ;;
+*/*) SELF="$(cd "${SELF%/*}" >/dev/null 2>&1 && pwd)/${SELF##*/}" ;;
+*) SELF="$(command -v -- "$SELF" 2>/dev/null || printf '%s' "$SELF")" ;;
+esac
+export MONO_SELF="$SELF"
+
+# Which sub-directories back the first two tabs (override + export to change).
+export MONO_APPS_DIR=${MONO_APPS_DIR:-apps}
+export MONO_PACKAGES_DIR=${MONO_PACKAGES_DIR:-packages}
+TABS=("$MONO_APPS_DIR" "$MONO_PACKAGES_DIR" worktrees)
+
+# ---------------------------------------------------------------------------
+# list <idx> - emit "<display>\t<abspath>" lines for the given tab
+# ---------------------------------------------------------------------------
+list_dir() {
+  local base=$1 d name
+  [[ -d $base ]] || return 0
+  for d in "$base"/*/; do
+    d=${d%/}
+    [[ -d $d && -f $d/package.json ]] || continue
+    name=${d##*/}
+    printf '%s\t%s\n' "$name" "$d"
+  done
+}
+
+emit_worktree() {
+  local root=$1 path=$2 br=${3:-'(no branch)'} rel
+  [[ -n $path ]] || return 0
+  if [[ $path == "$root" ]]; then
+    rel='.'
+  elif [[ $path == "$root"/* ]]; then
+    rel=${path#"$root"/}
+  else
+    rel=$path
+  fi
+  printf '%-36s %s\t%s\n' "$br" "$rel" "$path"
+}
+
+list_worktrees() {
+  local root=$1 line path='' br=''
+  while IFS= read -r line; do
+    case $line in
+    'worktree '*) path=${line#worktree } ;;
+    'branch '*)
+      br=${line#branch }
+      br=${br#refs/heads/}
+      ;;
+    'detached') br='(detached)' ;;
+    'bare') br='(bare)' ;;
+    '')
+      emit_worktree "$root" "$path" "$br"
+      path=''
+      br=''
+      ;;
+    esac
+  done < <(git -C "$root" worktree list --porcelain)
+  emit_worktree "$root" "$path" "$br"
+}
+
+cmd_list() {
+  local root=${MONO_ROOT:?MONO_ROOT not set}
+  case ${1:-0} in
+  0) list_dir "$root/$MONO_APPS_DIR" ;;
+  1) list_dir "$root/$MONO_PACKAGES_DIR" ;;
+  2) list_worktrees "$root" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# hdr <idx> - render the single-line tab bar (active tab highlighted) + hints
+# ---------------------------------------------------------------------------
+cmd_hdr() {
+  local active=${1:-0} i name out=''
+  for i in "${!TABS[@]}"; do
+    name=${TABS[$i]}
+    if [[ $i -eq $active ]]; then
+      out+=$'\e[1;30;46m '"$name"$' \e[0m' # active: bold black on cyan
+    else
+      out+=$'\e[90m '"$name"$' \e[0m' # inactive: dim grey
+    fi
+    out+=' '
+  done
+  out+=$'   \e[2mC-h/C-l: switch tabs · enter: cd · esc: cancel\e[0m'
+  printf '%s' "$out"
+}
+
+# ---------------------------------------------------------------------------
+# switch <idx> - emit the fzf action string that lands on the given tab
+# ---------------------------------------------------------------------------
+cmd_switch() {
+  local idx=${1:-0} name=${TABS[${1:-0}]}
+  printf 'change-header(%s)+change-prompt(%s> )+clear-query+reload(%s)+first' \
+    "$(cmd_hdr "$idx")" "$name" "'$MONO_SELF' list $idx"
+}
+
+# ---------------------------------------------------------------------------
+# subcommand dispatch (invoked by fzf on each keypress; no TTY needed)
+# ---------------------------------------------------------------------------
+case ${1:-} in
+list)
+  shift
+  cmd_list "$@"
+  exit 0
+  ;;
+hdr)
+  shift
+  cmd_hdr "$@"
+  exit 0
+  ;;
+switch)
+  shift
+  cmd_switch "$@"
+  exit 0
+  ;;
+esac
+
+# ---------------------------------------------------------------------------
+# main: locate the monorepo, launch the picker, print the chosen path
+# ---------------------------------------------------------------------------
+if ! command -v fzf >/dev/null 2>&1; then
+  printf 'mono-picker: fzf is not installed (see https://github.com/junegunn/fzf)\n' >&2
+  exit 1
+fi
+
+root=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) || {
+  printf 'mono-picker: not inside a git repository (cd into the monorepo first)\n' >&2
+  exit 1
+}
+export MONO_ROOT="$root"
+
+state=$(mktemp "${TMPDIR:-/tmp}/mono-picker.XXXXXX")
+printf '0' >"$state"
+export MONO_STATE="$state"
+trap 'rm -f "$state"' EXIT
+
+# Cycle helpers run in fzf's child shell on each keypress. Single-quoted on
+# purpose so $MONO_* expand then, not now.
+# shellcheck disable=SC2016
+next='n=$(( ( $(cat "$MONO_STATE") + 1 ) % 3 )); printf %s "$n" >"$MONO_STATE"; "$MONO_SELF" switch "$n"'
+# shellcheck disable=SC2016
+prev='n=$(( ( $(cat "$MONO_STATE") + 2 ) % 3 )); printf %s "$n" >"$MONO_STATE"; "$MONO_SELF" switch "$n"'
+
+selection=$(
+  "$MONO_SELF" list 0 | fzf \
+    --ansi \
+    --layout=reverse \
+    --header-first \
+    --height=45% \
+    --border \
+    --border-label=" ${root##*/} " \
+    --delimiter=$'\t' \
+    --with-nth=1 \
+    --nth=1 \
+    --prompt="$MONO_APPS_DIR> " \
+    --header="$("$MONO_SELF" hdr 0)" \
+    --bind="alt-o:transform:$next" \
+    --bind="ctrl-l:transform:$next" \
+    --bind="alt-i:transform:$prev" \
+    --bind="ctrl-h:transform:$prev"
+) || true
+
+[[ -n $selection ]] || exit 1
+printf '%s\n' "${selection##*$'\t'}"
